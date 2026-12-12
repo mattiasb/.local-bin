@@ -1,0 +1,363 @@
+#!/bin/bash
+
+# Dynamic dispatch
+# shellcheck disable=SC2329
+
+set -euo pipefail
+
+: "${XDG_DATA_HOME:=${HOME}/.local/share}"
+: "${XDG_STATE_HOME:=${HOME}/.local/state}"
+: "${XDG_CONFIG_HOME:=${HOME}/.config}"
+: "${XDG_CACHE_HOME:=${HOME}/.cache}"
+
+export MOZILLA_CACHE_DIR="${XDG_CACHE_HOME}/mozilla"
+export MOZILLA_CONFIG_DIR="${XDG_CONFIG_HOME}/mozilla"
+
+export FIREFOX_CACHE_DIR="${MOZILLA_CACHE_DIR}/firefox"
+export FIREFOX_CONFIG_DIR="${MOZILLA_CONFIG_DIR}/firefox"
+
+declare -a FIREFOX_PROFILES=(
+    default
+    kiosk
+)
+
+################################################################################
+## Utils
+
+function error {
+    echo "ERROR: ${*}" >/dev/stderr
+}
+
+function error-usage {
+    error "${*}"
+    echo
+    usage
+    return 2
+}
+
+function color {
+    local color
+
+    color="${1}"
+
+    if ! maxcolors=$(tput colors 2>/dev/null) || [ "${maxcolors}" -lt 8 ]; then
+        echo "${@:2}"
+        return
+    fi
+
+    case "${color}" in
+        b|black)   tput setaf 0 ;;
+        r|red)     tput setaf 1 ;;
+        g|green)   tput setaf 2 ;;
+        y|yellow)  tput setaf 3 ;;
+        u|blue)    tput setaf 4 ;;
+        m|magenta) tput setaf 5 ;;
+        c|cyan)    tput setaf 6 ;;
+        w|white)   tput setaf 7 ;;
+        *)         echo "ERROR: No such color ${color}!" >&2
+                   return 2     ;;
+    esac
+
+    echo "${@:2}"
+
+    tput sgr0
+}
+
+function task {
+    local msg out
+    local -a cmd
+
+    msg="${1}"
+    cmd=("${@:2}")
+
+    printf "%-50s" "${msg} ... "
+
+    if out="$("${cmd[@]}" 2>&1)"; then
+        echo -e "[ $(color g -n ✓) ]"
+    else
+        echo -e "[ $(color r -n ×) ]"
+        echo "${out}" | pr -to 6 >&2
+        return 1
+    fi
+}
+
+function confirm {
+    local default
+
+    default="${1}"
+
+    case "${default}" in
+        y) read -p "${*:2} [Y/n] " -n 1 -r -s ;;
+        n) read -p "${*:2} [N/y] " -n 1 -r -s ;;
+        *) echo "Unknown default value: '${default}'" >&2
+           return 2
+           ;;
+    esac
+
+    echo
+    [[ ${REPLY:-${default}} =~ ^[Yy]$ ]]
+}
+
+function sha256-verify {
+    local digest path
+
+    digest="${1}"
+    path="${2}"
+
+    echo "${digest} ${path}" | sha256sum --check --status
+}
+
+function download {
+    local url digest path
+
+    url="${1}"
+    digest="${2:-}"
+    path="${3:-$(basename "${url}")}"
+
+    curl -fsSLo "${path}" "${url}"
+
+    if [ -n "${digest}" ] && ! sha256-verify "${digest}" "${path}"; then
+        error "Failed sha256 validation: ${path}"
+        return 2
+    fi
+}
+
+function zip-install {
+    local archive dest path unpacked
+
+    archive="${1}"
+    dest="${2}"
+    path="${3:-}"
+
+    unpacked="${archive%.*}"
+
+    rm -rf "${unpacked}" "${dest}"
+
+    unzip "${archive}" -d "${unpacked}"
+
+    mkdir -p  "$(dirname "${dest}")"
+    cp    -r  "${unpacked}/${path}" "${dest}"
+    rm    -rf "${unpacked}"
+}
+
+function download-github {
+    local org repo tag archive path digest
+
+    org="${1}"
+    repo="${2}"
+    tag="${3}"
+    archive="${4}"
+    digest="${5:-}"
+    path="${6:-${archive}}"
+
+    url="https://github.com/${org}/${repo}/releases/download/${tag}/${archive}"
+
+    download "${url}" "${digest}" "${path}"
+}
+
+function update-anti-nova {
+    local version digest archive dest
+
+    version="${1}"
+    digest="${2}"
+
+    archive="${HOME}/Downloads/anti-nova-${version}.zip"
+    dest="${MOZILLA_CONFIG_DIR}/profile.skel/chrome/ext/anti-nova-${version}"
+
+    download-github                                 \
+        JibsouX                                                               \
+        firefox-proton-anti-nova-theme                                        \
+        "V${version}"                                                         \
+        chrome.zip                                                            \
+        "${digest}"                                                           \
+        "${archive}"
+
+    zip-install "${archive}" "${dest}" chrome
+}
+
+################################################################################
+## Profiles
+
+function profiles-path {
+    local name
+
+    name="${1}"
+
+    echo "Profiles/${name,,}"
+}
+
+function profiles-fullpath {
+    local name
+
+    name="${1}"
+
+    echo "${FIREFOX_CONFIG_DIR}/$(profiles-path "${name}")"
+}
+
+function profiles-init {
+    mkdir -p "${FIREFOX_CONFIG_DIR}"
+    cat <<-EOM > "${FIREFOX_CONFIG_DIR}/profiles.ini"
+	[General]
+	StartWithLastProfile=1
+	Version=2
+	EOM
+}
+
+function profiles-create {
+    local name
+
+    name="${1}"
+
+    firefox --createprofile "${name} $(profiles-fullpath "${name}")"
+}
+
+function profiles-set-default {
+    local name
+
+    name="${1}"
+
+    timeout -fp 2 firefox --headless --screenshot /dev/null -P "${name}"       \
+            2> >(grep -v '\*\*\* You are running in headless mode\.')
+}
+
+function profiles-sync {
+    local profile path
+
+    profile="${1}"
+    path="$(profiles-fullpath "${profile}")"
+
+    rm -rf "${path}/chrome"
+
+    if [ -d "${MOZILLA_CONFIG_DIR}/profile.skel/chrome/" ]; then
+        cp -r  "${MOZILLA_CONFIG_DIR}/profile.skel/chrome/" "${path}"
+    fi
+
+    if [ -f "${MOZILLA_CONFIG_DIR}/profile.skel/user.js" ]; then
+        cp "${MOZILLA_CONFIG_DIR}/profile.skel/user.js" "${path}/user.js"
+    fi
+
+}
+
+################################################################################
+## Commands
+
+function cmd-profiles {
+    cmd-profiles-init
+    cmd-chrome-update
+    cmd-profiles-sync
+}
+
+function cmd-profiles-init {
+    local profile
+
+    if   [ -d "${FIREFOX_CONFIG_DIR}" ]; then
+        echo "Init: Config already exists ..."
+        return
+    elif [ -e "${FIREFOX_CONFIG_DIR}" ]; then
+        error "Init: Not a directory: ${FIREFOX_CONFIG_DIR}"
+        return 2
+    fi
+
+    task "Init: Initialize profiles" profiles-init
+
+    for profile in "${FIREFOX_PROFILES[@]}"; do
+        task "Init: Create profile ${profile}" profiles-create "${profile}"
+    done
+
+    task "Init: Set default profile" profiles-set-default default
+}
+
+function cmd-profiles-sync {
+    local profile
+
+    for profile in "${FIREFOX_PROFILES[@]}"; do
+        task "Sync: ${profile}" profiles-sync "${profile}"
+    done
+}
+
+function cmd-wipe {
+    if [ "${OPT_YES}" != true ]; then
+        echo "This will wipe all Firefox configuration (and cache)!"
+        echo
+
+        if ! confirm n "Are you sure you want to continue?"; then
+            return
+        fi
+        echo
+    fi
+
+    task "Wiping cache"  rm -rf "${FIREFOX_CACHE_DIR}"
+    task "Wiping config" rm -rf "${FIREFOX_CONFIG_DIR}"
+}
+
+function cmd-chrome-update {
+    task "Update: anti-nova"                                                   \
+         update-anti-nova                                                      \
+         0.9.8 e1ad7ed4165957829c7359a14208fdc61ad6009d705ccd5fae3e400b04336b0b
+}
+
+################################################################################
+## Main
+
+function usage {
+    cat <<EOM
+Usage: $(basename "${0}") [-h | --help] <CMD>
+
+  -h, --help    Show this help message.
+  -y, --yes     Answer yes to all questions.
+
+Where <CMD>:
+
+  profiles       — Update external chrome and then init and sync profiles.
+  profiles-init  — Generate initial profiles.
+  profiles-sync  — Sync profiles.
+  chrome-update  — Update external chrome (like anti-nova).
+  wipe           — Wipe config and cache.
+
+EOM
+}
+
+function main {
+    local o name opts long
+    local cmd
+
+    name="$(basename "${0}")"
+    opts="hy"
+    long="help,yes"
+    o="$(getopt -o "${opts}" -l "${long}" -n "${name}" -- "${@}")"
+    eval set -- "${o}"
+
+    OPT_YES=false
+    while true; do
+        case "${1}" in
+            -h | --help)
+                usage
+                exit
+                ;;
+
+            -y | --yes)
+                OPT_YES=true
+                shift
+                ;;
+
+            -- ) shift; break ;;
+            * ) break ;;
+        esac
+    done
+    export OPT_YES
+
+    if pgrep firefox >/dev/null; then
+        error "Can't run ff while Firefox is running!"
+        return 2
+    fi
+
+    cmd="${1:-}"
+    case "${cmd}" in
+        chrome-update|profiles|profiles-init|profiles-sync|wipe)
+            "cmd-${cmd}"                                                      ;;
+        '') error-usage  "Missing command!"                                   ;;
+        *)  error-usage  "Unknown command: ${cmd} !"                          ;;
+    esac
+}
+
+main "${@}"; exit
