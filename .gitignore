@@ -49,6 +49,7 @@
 /helmfile
 /htmldiff
 /in2csv
+/ingress2gateway
 /ipython
 /ipython3
 /jp
@@ -67,6 +68,7 @@
 /kubectl-doc
 /kubectl-each
 /kubectl-everything
+/kubectl-job
 /kubectl-namespace
 /kubectl-pv
 /kubectl-secret
@@ -138,4 +140,3 @@
 /yard
 /yardoc
 /yri
-/kubectl-job
