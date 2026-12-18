@@ -291,9 +291,8 @@ function cmd-wipe {
 }
 
 function cmd-chrome-update {
-    task "Update: anti-nova"                                                   \
-         update-anti-nova                                                      \
-         0.9.8 e1ad7ed4165957829c7359a14208fdc61ad6009d705ccd5fae3e400b04336b0b
+    task "Update: anti-nova" update-anti-nova 0.9.10                           \
+         f9326ffcdfe004c17aa71cec26756dde53a5f1909f182d968029eb2a280a3df7
 }
 
 ################################################################################
